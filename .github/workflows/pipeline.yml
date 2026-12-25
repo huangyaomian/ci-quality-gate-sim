@@ -16,28 +16,40 @@ jobs:
         run: |
           set -euo pipefail
           API="https://console.altare.gg/api"
+          ALTARE_TOKEN="$(printf '%s' "$ALTARE_TOKEN" | tr -d '[:space:]')"
+          case "$ALTARE_TOKEN" in
+            alt_*) echo "ALTARE_TOKEN format: alt_... (length ${#ALTARE_TOKEN})" ;;
+            *) echo "::warning::ALTARE_TOKEN does not start with alt_ (length ${#ALTARE_TOKEN})" ;;
+          esac
           AUTH="Authorization: Bearer $ALTARE_TOKEN"
-          SELF="$(curl -fsS -H "$AUTH" "$API/api-tokens/self")"
-          echo "api-tokens/self: $SELF"
+          UA="ci-quality-gate-sim-github-actions"
+          RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/api-tokens/self")"
+          CODE="${RESP##*$'\n'}"; SELF="${RESP%$'\n'*}"
+          echo "api-tokens/self HTTP $CODE: $SELF"
+          if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::/api-tokens/self failed (HTTP $CODE)"; exit 1; fi
           TEAM="$(printf '%s' "$SELF" | jq -r '.team_id // .teamId // .tenant_id // .tenantId // .team.id // .tenant.id // .data.team_id // .data.teamId // .data.tenant_id // .data.tenantId // .data.team.id // .data.tenant.id // empty')"
           if [ -z "$TEAM" ]; then echo "::error::Could not parse team id from /api-tokens/self"; exit 1; fi
           echo "Team: $TEAM"
-          SERVERS="$(curl -fsS -H "$AUTH" "$API/tenants/$TEAM/servers")"
-          echo "servers: $SERVERS"
+          RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/tenants/$TEAM/servers")"
+          CODE="${RESP##*$'\n'}"; SERVERS="${RESP%$'\n'*}"
+          echo "servers HTTP $CODE: $SERVERS"
+          if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::List servers failed (HTTP $CODE)"; exit 1; fi
           APP="$(printf '%s' "$SERVERS" | jq -r '[(if type == "array" then .[] elif (.servers | type) == "array" then .servers[] elif (.data | type) == "array" then .data[] elif (.items | type) == "array" then .items[] else empty end) | select(.name == "ci-quality-gate-sim")] | (.[0] // {}) | (.id // .server_id // .serverId // .app_id // .appId // empty)')"
           if [ -z "$APP" ]; then echo "::error::Server ci-quality-gate-sim not found"; exit 1; fi
           echo "App: $APP"
-          DEPLOY_RESPONSE="$(curl -fsS -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$API/tenants/$TEAM/servers/$APP/git/deploy")"
-          echo "deploy: $DEPLOY_RESPONSE"
+          RESP="$(curl -sS -X POST -H "$AUTH" -H 'Accept: application/json' -H 'Content-Type: application/json' -A "$UA" -w '\n%{http_code}' -d '{}' "$API/tenants/$TEAM/servers/$APP/git/deploy")"
+          CODE="${RESP##*$'\n'}"; DEPLOY_RESPONSE="${RESP%$'\n'*}"
+          echo "deploy HTTP $CODE: $DEPLOY_RESPONSE"
+          if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Deploy request failed (HTTP $CODE)"; exit 1; fi
           DEPLOY="$(printf '%s' "$DEPLOY_RESPONSE" | jq -r '.id // .deployment_id // .deploymentId // .deployment.id // .data.id // .data.deployment_id // .data.deploymentId // .data.deployment.id // empty')"
           if [ -z "$DEPLOY" ]; then echo "::error::Could not parse deployment id"; exit 1; fi
           echo "Deployment: $DEPLOY"
           for i in $(seq 1 90); do
-            RESP="$(curl -sS -H "$AUTH" -w '\n%{http_code}' "$API/tenants/$TEAM/servers/$APP/git/deployments/$DEPLOY" || true)"
+            RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/tenants/$TEAM/servers/$APP/git/deployments/$DEPLOY" || true)"
             CODE="${RESP##*$'\n'}"
             BODY="${RESP%$'\n'*}"
             if [ "$CODE" = "404" ] || [ "$CODE" = "405" ]; then
-              RESP="$(curl -sS -H "$AUTH" -w '\n%{http_code}' "$API/git/deployments/$DEPLOY" || true)"
+              RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/git/deployments/$DEPLOY" || true)"
               CODE="${RESP##*$'\n'}"
               BODY="${RESP%$'\n'*}"
             fi

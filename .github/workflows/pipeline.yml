@@ -17,46 +17,56 @@ jobs:
           set -euo pipefail
           API="https://console.altare.gg/api"
           ALTARE_TOKEN="$(printf '%s' "$ALTARE_TOKEN" | tr -d '[:space:]')"
-          case "$ALTARE_TOKEN" in
-            alt_*) echo "ALTARE_TOKEN format: alt_... (length ${#ALTARE_TOKEN})" ;;
-            *) echo "::warning::ALTARE_TOKEN does not start with alt_ (length ${#ALTARE_TOKEN})" ;;
-          esac
           AUTH="Authorization: Bearer $ALTARE_TOKEN"
           UA="ci-quality-gate-sim-github-actions"
-          RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/api-tokens/self")"
-          CODE="${RESP##*$'\n'}"; SELF="${RESP%$'\n'*}"
-          echo "api-tokens/self HTTP $CODE: $SELF"
+          CODE=""
+          BODY=""
+          api_req() {
+            local method="$1" path="$2" data="${3:-}" attempt resp
+            for attempt in 1 2 3 4 5 6; do
+              if [ -n "$data" ]; then
+                resp="$(curl -sS -X "$method" -H "$AUTH" -H 'Accept: application/json' -H 'Content-Type: application/json' -A "$UA" -w '\n%{http_code}' -d "$data" "$API$path" || true)"
+              else
+                resp="$(curl -sS -X "$method" -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API$path" || true)"
+              fi
+              CODE="${resp##*$'\n'}"
+              BODY="${resp%$'\n'*}"
+              echo "$method $path HTTP $CODE: $BODY"
+              case "$CODE" in
+                403|429|500|502|503|504|000)
+                  if [ "$attempt" -lt 6 ]; then
+                    echo "Retrying in $((attempt * 20))s (attempt $attempt/6)"
+                    sleep $((attempt * 20))
+                    continue
+                  fi
+                  ;;
+              esac
+              return 0
+            done
+          }
+          api_req GET "/api-tokens/self"
           if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::/api-tokens/self failed (HTTP $CODE)"; exit 1; fi
-          TEAM="$(printf '%s' "$SELF" | jq -r '.team_id // .teamId // .tenant_id // .tenantId // .team.id // .tenant.id // .data.team_id // .data.teamId // .data.tenant_id // .data.tenantId // .data.team.id // .data.tenant.id // empty')"
+          TEAM="$(printf '%s' "$BODY" | jq -r '.team_id // .teamId // .tenant_id // .tenantId // .team.id // .tenant.id // .data.team_id // .data.teamId // .data.tenant_id // .data.tenantId // .data.team.id // .data.tenant.id // empty')"
           if [ -z "$TEAM" ]; then echo "::error::Could not parse team id from /api-tokens/self"; exit 1; fi
           echo "Team: $TEAM"
-          RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/tenants/$TEAM/servers")"
-          CODE="${RESP##*$'\n'}"; SERVERS="${RESP%$'\n'*}"
-          echo "servers HTTP $CODE: $SERVERS"
+          api_req GET "/tenants/$TEAM/servers"
           if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::List servers failed (HTTP $CODE)"; exit 1; fi
-          APP="$(printf '%s' "$SERVERS" | jq -r '[(if type == "array" then .[] elif (.servers | type) == "array" then .servers[] elif (.data | type) == "array" then .data[] elif (.items | type) == "array" then .items[] else empty end) | select(.name == "ci-quality-gate-sim")] | (.[0] // {}) | (.id // .server_id // .serverId // .app_id // .appId // empty)')"
+          APP="$(printf '%s' "$BODY" | jq -r '[(if type == "array" then .[] elif (.servers | type) == "array" then .servers[] elif (.data | type) == "array" then .data[] elif (.items | type) == "array" then .items[] else empty end) | select(.name == "ci-quality-gate-sim")] | (.[0] // {}) | (.id // .server_id // .serverId // .app_id // .appId // empty)')"
           if [ -z "$APP" ]; then echo "::error::Server ci-quality-gate-sim not found"; exit 1; fi
           echo "App: $APP"
-          RESP="$(curl -sS -X POST -H "$AUTH" -H 'Accept: application/json' -H 'Content-Type: application/json' -A "$UA" -w '\n%{http_code}' -d '{}' "$API/tenants/$TEAM/servers/$APP/git/deploy")"
-          CODE="${RESP##*$'\n'}"; DEPLOY_RESPONSE="${RESP%$'\n'*}"
-          echo "deploy HTTP $CODE: $DEPLOY_RESPONSE"
+          api_req POST "/tenants/$TEAM/servers/$APP/git/deploy" '{}'
           if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Deploy request failed (HTTP $CODE)"; exit 1; fi
-          DEPLOY="$(printf '%s' "$DEPLOY_RESPONSE" | jq -r '.id // .deployment_id // .deploymentId // .deployment.id // .data.id // .data.deployment_id // .data.deploymentId // .data.deployment.id // empty')"
+          DEPLOY="$(printf '%s' "$BODY" | jq -r '.id // .deployment_id // .deploymentId // .deployment.id // .data.id // .data.deployment_id // .data.deploymentId // .data.deployment.id // empty')"
           if [ -z "$DEPLOY" ]; then echo "::error::Could not parse deployment id"; exit 1; fi
           echo "Deployment: $DEPLOY"
           for i in $(seq 1 90); do
-            RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/tenants/$TEAM/servers/$APP/git/deployments/$DEPLOY" || true)"
-            CODE="${RESP##*$'\n'}"
-            BODY="${RESP%$'\n'*}"
+            api_req GET "/tenants/$TEAM/servers/$APP/git/deployments/$DEPLOY"
             if [ "$CODE" = "404" ] || [ "$CODE" = "405" ]; then
-              RESP="$(curl -sS -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API/git/deployments/$DEPLOY" || true)"
-              CODE="${RESP##*$'\n'}"
-              BODY="${RESP%$'\n'*}"
+              api_req GET "/git/deployments/$DEPLOY"
             fi
-            echo "[$i] HTTP $CODE $BODY"
             if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Deployment status request failed (HTTP $CODE)"; exit 1; fi
             STATUS="$(printf '%s' "$BODY" | jq -r '.status // .state // .deployment.status // .deployment.state // .data.status // .data.state // .data.deployment.status // .data.deployment.state // empty' | tr '[:upper:]' '[:lower:]')"
-            echo "Status: $STATUS"
+            echo "[$i] Status: $STATUS"
             case "$STATUS" in
               live|succeeded|success|completed|deployed) echo "Deployment is live"; exit 0 ;;
               failed|failure|error|errored|cancelled|canceled|rolled_back|rollback) echo "::error::Deployment failed with status: $STATUS"; exit 1 ;;

@@ -15,6 +15,8 @@ def test_register_and_login_via_ui(page, base_url, credentials):
     reg.locator("input[name='password']").fill(credentials["password"])
     reg.locator("button, input[type='submit']").first.click()
     page.wait_for_load_state("networkidle")
+    assert "注册成功" in page.content()
+    page.goto(base_url)
 
     login = page.locator("form[action='/login']")
     login.locator("input[name='username']").fill(credentials["username"])

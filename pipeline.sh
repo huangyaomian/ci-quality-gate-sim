@@ -5,12 +5,8 @@ cd "$(dirname "$0")"
 PORT=18080; BASE=http://127.0.0.1:$PORT; PID=""
 log(){ echo "[pipeline] $*"; }
 gate(){
-  local user="gate$RANDOM$RANDOM" jar=$1
-  curl -sf -X POST -d "username=$user&password=GatePass123" $BASE/register >/dev/null || { log "gate register FAIL"; return 1; }
-  curl -sf -c /tmp/gate-cookies.txt -X POST -d "username=$user&password=GatePass123" $BASE/login >/dev/null || { log "gate login FAIL"; return 1; }
-  curl -sf -b /tmp/gate-cookies.txt $BASE/ | grep -q "登录成功" || { log "gate home FAIL"; return 1; }
-  if curl -sf -X POST -d "username=$user&password=wrong" $BASE/login >/dev/null; then log "gate wrong-password FAIL"; return 1; fi
-  log "gate PASS (register/login/home/wrong-password)"; return 0
+  log "gate: pytest api-tests (register/login/home/wrong-password)"
+  BASE_URL=$BASE python3 -m pytest api-tests -v
 }
 deploy(){ # $1=jar $2=version $3=login-bug
   [ -n "$PID" ] && kill $PID 2>/dev/null; sleep 1

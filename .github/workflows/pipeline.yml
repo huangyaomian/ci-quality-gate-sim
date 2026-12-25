@@ -11,5 +11,9 @@ jobs:
         with: { python-version: '3.12' }
       - name: Install gate test deps
         run: pip install -r api-tests/requirements.txt
-      - name: Build -> Deploy -> Quality Gate (pytest) -> Rollback
+      - name: Build -> Deploy Render -> Gate external API -> Rollback on fail
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          GATE_BASE_URL: https://ci-quality-gate-sim.onrender.com
         run: bash pipeline.sh

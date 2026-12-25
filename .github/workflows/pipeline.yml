@@ -1,5 +1,10 @@
 name: pipeline
-on: [push, workflow_dispatch]
+on:
+  push:
+    paths-ignore:
+      - 'api-tests/**'
+      - '**.md'
+  workflow_dispatch:
 jobs:
   build-deploy-gate-rollback:
     runs-on: ubuntu-latest

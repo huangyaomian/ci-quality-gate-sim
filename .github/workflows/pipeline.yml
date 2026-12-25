@@ -22,3 +22,18 @@ jobs:
           RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
           GATE_BASE_URL: https://ci-quality-gate-sim.onrender.com
         run: bash pipeline.sh
+  ui-gate:
+    needs: build-deploy-gate-rollback
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Install UI test deps
+        run: |
+          pip install -r ui-tests/requirements.txt
+          playwright install --with-deps chromium
+      - name: Web UI gate (Playwright)
+        env:
+          BASE_URL: https://ci-quality-gate-sim.onrender.com
+        run: pytest ui-tests -v

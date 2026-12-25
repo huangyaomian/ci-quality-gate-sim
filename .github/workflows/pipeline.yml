@@ -10,18 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17', cache: maven }
+      - name: Deploy to Altare
+        uses: altare-gg/deploy-action@v1
+        with:
+          token: ${{ secrets.ALTARE_TOKEN }}
+          app: ci-quality-gate-sim
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - name: Install gate test deps
+      - name: Install API gate test deps
         run: pip install -r api-tests/requirements.txt
-      - name: Build -> Deploy Render -> Gate external API -> Rollback on fail
+      - name: API quality gate (Altare external)
         env:
-          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
-          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
-          GATE_BASE_URL: https://ci-quality-gate-sim.onrender.com
-        run: bash pipeline.sh
+          BASE_URL: https://ci-quality-gate-sim.go.altare.global
+        run: pytest api-tests -v
   ui-gate:
     needs: build-deploy-gate-rollback
     runs-on: ubuntu-latest
@@ -35,5 +36,5 @@ jobs:
           playwright install --with-deps chromium
       - name: Web UI gate (Playwright)
         env:
-          BASE_URL: https://ci-quality-gate-sim.onrender.com
+          BASE_URL: https://ci-quality-gate-sim.go.altare.global
         run: pytest ui-tests -v

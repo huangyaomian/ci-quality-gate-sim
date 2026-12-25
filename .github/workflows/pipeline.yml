@@ -10,11 +10,49 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Deploy to Altare
-        uses: altare-gg/deploy-action@v1
-        with:
-          token: ${{ secrets.ALTARE_TOKEN }}
-          app: ci-quality-gate-sim
+      - name: Deploy to Altare (API)
+        env:
+          ALTARE_TOKEN: ${{ secrets.ALTARE_TOKEN }}
+        run: |
+          set -euo pipefail
+          API="https://console.altare.gg/api"
+          AUTH="Authorization: Bearer $ALTARE_TOKEN"
+          SELF="$(curl -fsS -H "$AUTH" "$API/api-tokens/self")"
+          echo "api-tokens/self: $SELF"
+          TEAM="$(printf '%s' "$SELF" | jq -r '.team_id // .teamId // .tenant_id // .tenantId // .team.id // .tenant.id // .data.team_id // .data.teamId // .data.tenant_id // .data.tenantId // .data.team.id // .data.tenant.id // empty')"
+          if [ -z "$TEAM" ]; then echo "::error::Could not parse team id from /api-tokens/self"; exit 1; fi
+          echo "Team: $TEAM"
+          SERVERS="$(curl -fsS -H "$AUTH" "$API/tenants/$TEAM/servers")"
+          echo "servers: $SERVERS"
+          APP="$(printf '%s' "$SERVERS" | jq -r '[(if type == "array" then .[] elif (.servers | type) == "array" then .servers[] elif (.data | type) == "array" then .data[] elif (.items | type) == "array" then .items[] else empty end) | select(.name == "ci-quality-gate-sim")] | (.[0] // {}) | (.id // .server_id // .serverId // .app_id // .appId // empty)')"
+          if [ -z "$APP" ]; then echo "::error::Server ci-quality-gate-sim not found"; exit 1; fi
+          echo "App: $APP"
+          DEPLOY_RESPONSE="$(curl -fsS -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{}' "$API/tenants/$TEAM/servers/$APP/git/deploy")"
+          echo "deploy: $DEPLOY_RESPONSE"
+          DEPLOY="$(printf '%s' "$DEPLOY_RESPONSE" | jq -r '.id // .deployment_id // .deploymentId // .deployment.id // .data.id // .data.deployment_id // .data.deploymentId // .data.deployment.id // empty')"
+          if [ -z "$DEPLOY" ]; then echo "::error::Could not parse deployment id"; exit 1; fi
+          echo "Deployment: $DEPLOY"
+          for i in $(seq 1 90); do
+            RESP="$(curl -sS -H "$AUTH" -w '\n%{http_code}' "$API/tenants/$TEAM/servers/$APP/git/deployments/$DEPLOY" || true)"
+            CODE="${RESP##*$'\n'}"
+            BODY="${RESP%$'\n'*}"
+            if [ "$CODE" = "404" ] || [ "$CODE" = "405" ]; then
+              RESP="$(curl -sS -H "$AUTH" -w '\n%{http_code}' "$API/git/deployments/$DEPLOY" || true)"
+              CODE="${RESP##*$'\n'}"
+              BODY="${RESP%$'\n'*}"
+            fi
+            echo "[$i] HTTP $CODE $BODY"
+            if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Deployment status request failed (HTTP $CODE)"; exit 1; fi
+            STATUS="$(printf '%s' "$BODY" | jq -r '.status // .state // .deployment.status // .deployment.state // .data.status // .data.state // .data.deployment.status // .data.deployment.state // empty' | tr '[:upper:]' '[:lower:]')"
+            echo "Status: $STATUS"
+            case "$STATUS" in
+              live|succeeded|success|completed|deployed) echo "Deployment is live"; exit 0 ;;
+              failed|failure|error|errored|cancelled|canceled|rolled_back|rollback) echo "::error::Deployment failed with status: $STATUS"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for deployment to become live"
+          exit 1
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - name: Install API gate test deps

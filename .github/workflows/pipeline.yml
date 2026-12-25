@@ -5,6 +5,9 @@ on:
       - 'api-tests/**'
       - '**.md'
   workflow_dispatch:
+concurrency:
+  group: altare-deploy
+  cancel-in-progress: false
 jobs:
   build-deploy-gate-rollback:
     runs-on: ubuntu-latest
@@ -54,6 +57,17 @@ jobs:
           APP="$(printf '%s' "$BODY" | jq -r '[(if type == "array" then .[] elif (.servers | type) == "array" then .servers[] elif (.data | type) == "array" then .data[] elif (.items | type) == "array" then .items[] else empty end) | select(.name == "ci-quality-gate-sim")] | (.[0] // {}) | (.id // .server_id // .serverId // .app_id // .appId // empty)')"
           if [ -z "$APP" ]; then echo "::error::Server ci-quality-gate-sim not found"; exit 1; fi
           echo "App: $APP"
+          # Capture the currently-live commit BEFORE deploying, as the rollback target.
+          api_req GET "/tenants/$TEAM/servers/$APP/git"
+          if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Get current git state failed (HTTP $CODE); not deploying without a rollback target"; exit 1; fi
+          PREV_SHA="$(printf '%s' "$BODY" | jq -r '.commit.sha // .data.commit.sha // .git.commit.sha // empty')"
+          if [ -z "$PREV_SHA" ]; then echo "::error::Could not parse commit.sha from GET /tenants/$TEAM/servers/$APP/git; not deploying"; exit 1; fi
+          echo "Rollback target PREV_SHA=$PREV_SHA (deploying $GITHUB_SHA)"
+          {
+            echo "PREV_SHA=$PREV_SHA"
+            echo "TEAM=$TEAM"
+            echo "APP=$APP"
+          } >> "$GITHUB_ENV"
           api_req POST "/tenants/$TEAM/servers/$APP/git/deploy" '{}'
           if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Deploy request failed (HTTP $CODE)"; exit 1; fi
           DEPLOY="$(printf '%s' "$BODY" | jq -r '.id // .deployment_id // .deploymentId // .deployment.id // .data.id // .data.deployment_id // .data.deploymentId // .data.deployment.id // empty')"
@@ -80,21 +94,86 @@ jobs:
       - name: Install API gate test deps
         run: pip install -r api-tests/requirements.txt
       - name: API quality gate (Altare external)
+        id: api_gate
         env:
           BASE_URL: https://ci-quality-gate-sim.go.altare.global
         run: pytest api-tests -v
-  ui-gate:
-    needs: build-deploy-gate-rollback
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
+      # UI gate runs in this same job so a UI failure also reaches the rollback step below.
       - name: Install UI test deps
         run: |
           pip install -r ui-tests/requirements.txt
           playwright install --with-deps chromium
       - name: Web UI gate (Playwright)
+        id: ui_gate
         env:
           BASE_URL: https://ci-quality-gate-sim.go.altare.global
         run: pytest ui-tests -v
+      - name: Auto rollback to PREV_SHA on gate failure
+        id: rollback
+        if: failure() && (steps.api_gate.outcome == 'failure' || steps.ui_gate.outcome == 'failure')
+        env:
+          ALTARE_TOKEN: ${{ secrets.ALTARE_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Gate failed (api=${{ steps.api_gate.outcome }} ui=${{ steps.ui_gate.outcome }}); rolling back to PREV_SHA=$PREV_SHA"
+          if [ -z "${PREV_SHA:-}" ] || [ -z "${TEAM:-}" ] || [ -z "${APP:-}" ]; then echo "::error::PREV_SHA/TEAM/APP missing, cannot roll back"; exit 1; fi
+          API="https://console.altare.gg/api"
+          ALTARE_TOKEN="$(printf '%s' "$ALTARE_TOKEN" | tr -d '[:space:]')"
+          AUTH="Authorization: Bearer $ALTARE_TOKEN"
+          UA="ci-quality-gate-sim-github-actions"
+          CODE=""
+          BODY=""
+          api_req() {
+            local method="$1" path="$2" data="${3:-}" attempt resp
+            for attempt in 1 2 3 4 5 6; do
+              if [ -n "$data" ]; then
+                resp="$(curl -sS -X "$method" -H "$AUTH" -H 'Accept: application/json' -H 'Content-Type: application/json' -A "$UA" -w '\n%{http_code}' -d "$data" "$API$path" || true)"
+              else
+                resp="$(curl -sS -X "$method" -H "$AUTH" -H 'Accept: application/json' -A "$UA" -w '\n%{http_code}' "$API$path" || true)"
+              fi
+              CODE="${resp##*$'\n'}"
+              BODY="${resp%$'\n'*}"
+              echo "$method $path HTTP $CODE: $BODY"
+              case "$CODE" in
+                403|429|500|502|503|504|000)
+                  if [ "$attempt" -lt 6 ]; then
+                    echo "Retrying in $((attempt * 20))s (attempt $attempt/6)"
+                    sleep $((attempt * 20))
+                    continue
+                  fi
+                  ;;
+              esac
+              return 0
+            done
+          }
+          api_req POST "/tenants/$TEAM/servers/$APP/git/deploy" "{\"sha\":\"$PREV_SHA\"}"
+          if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Rollback deploy request failed (HTTP $CODE)"; exit 1; fi
+          DEPLOY="$(printf '%s' "$BODY" | jq -r '.id // .deployment_id // .deploymentId // .deployment.id // .data.id // .data.deployment_id // .data.deploymentId // .data.deployment.id // empty')"
+          if [ -z "$DEPLOY" ]; then echo "::error::Could not parse rollback deployment id"; exit 1; fi
+          echo "Rollback deployment: $DEPLOY"
+          for i in $(seq 1 90); do
+            api_req GET "/tenants/$TEAM/servers/$APP/git/deployments/$DEPLOY"
+            if [ "$CODE" = "404" ] || [ "$CODE" = "405" ]; then
+              api_req GET "/git/deployments/$DEPLOY"
+            fi
+            if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then echo "::error::Rollback status request failed (HTTP $CODE)"; exit 1; fi
+            STATUS="$(printf '%s' "$BODY" | jq -r '.status // .state // .deployment.status // .deployment.state // .data.status // .data.state // .data.deployment.status // .data.deployment.state // empty' | tr '[:upper:]' '[:lower:]')"
+            echo "[$i] Rollback status: $STATUS"
+            case "$STATUS" in
+              live|succeeded|success|completed|deployed) echo "Rollback is live at $PREV_SHA"; exit 0 ;;
+              failed|failure|error|errored|cancelled|canceled|rolled_back|rollback) echo "::error::Rollback deployment failed with status: $STATUS"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for rollback to become live"
+          exit 1
+      - name: Re-test API quality gate after rollback
+        if: failure() && steps.rollback.outcome == 'success'
+        env:
+          BASE_URL: https://ci-quality-gate-sim.go.altare.global
+        run: pytest api-tests -v
+      - name: Fail job (gate failed, even though rollback succeeded)
+        if: failure() && (steps.api_gate.outcome == 'failure' || steps.ui_gate.outcome == 'failure')
+        run: |
+          echo "::error::Quality gate failed; rolled back to PREV_SHA=${PREV_SHA:-unknown}. Job stays red."
+          exit 1
